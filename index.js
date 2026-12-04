@@ -52,6 +52,31 @@ function createMutex() {
   }
 }
 
+/**
+ * Reads one numeric config value with an explicit range and a documented default.
+ *
+ * `Math.max(min, Number(raw))` is not a validator: `Number('abc')` is NaN and
+ * `Math.max(1, NaN)` is NaN. A NaN limit makes `runningCount < maxConcurrent` false
+ * forever, so the queue silently stops dispatching. Missing input keeps the default;
+ * non-finite input (NaN, Infinity, unparsable strings, objects) falls back to the
+ * default with a warning; finite out-of-range input is clamped to the nearest bound.
+ */
+function readBoundedConfig(config, key, bounds, logger) {
+  const { def, min, max } = bounds
+  const raw = config?.[key]
+  if (raw === undefined) return def
+  const n = Number(raw)
+  if (!Number.isFinite(n)) {
+    logger?.warn?.(`dsh-superagent-mini: config.${key}=${String(raw)} 不是有限数字，退回默认值 ${def}`)
+    return def
+  }
+  const value = Math.min(max, Math.max(min, Math.floor(n)))
+  if (value !== n) {
+    logger?.warn?.(`dsh-superagent-mini: config.${key}=${String(raw)} 超出 [${min}, ${max}]，取 ${value}`)
+  }
+  return value
+}
+
 /** The admission matrix from `src/admission.ts` upstream. Only authored cells are legal. */
 const ADMISSION_DEFAULTS = {
   listedUnaddressed: 'inferred',
@@ -111,11 +136,14 @@ export function apply(ctx, config = {}) {
   // lock: memory tools should not queue behind Ticket bookkeeping, but two concurrent
   // writers must still not read the same snapshot and drop each other's rows.
   const memoryLock = createMutex()
-  const executorTimeoutMs = Math.max(1_000, Number(config.executorTimeoutMs ?? DEFAULT_EXECUTOR_TIMEOUT_MS))
-  const maxRetries = Math.max(0, Number(config.maxRetries ?? DEFAULT_MAX_RETRIES))
+  const executorTimeoutMs = readBoundedConfig(config, 'executorTimeoutMs',
+    { def: DEFAULT_EXECUTOR_TIMEOUT_MS, min: 1_000, max: 3_600_000 }, ctx.logger)
+  const maxRetries = readBoundedConfig(config, 'maxRetries',
+    { def: DEFAULT_MAX_RETRIES, min: 0, max: 100 }, ctx.logger)
   // Recovery runs during `apply`, which is before every other plugin has finished registering
   // the services `dispatchTicket` needs. Give the tree a moment before pumping the queue.
-  const startupDelayMs = Math.max(0, Number(config.startupDelayMs ?? 1_500))
+  const startupDelayMs = readBoundedConfig(config, 'startupDelayMs',
+    { def: 1_500, min: 0, max: 3_600_000 }, ctx.logger)
   const startedAt = Date.now()
 
   // Team state: several people may ask at once, so Requests queue instead of all starting.
@@ -127,7 +155,7 @@ export function apply(ctx, config = {}) {
   // Executors at once — not even when a reply re-queues a Ticket that was already queued, or a
   // retry fires while the previous attempt is still winding down.
   const inFlight = new Set()
-  const maxConcurrent = Math.max(1, Number(config.maxConcurrent ?? 2))
+  const maxConcurrent = readBoundedConfig(config, 'maxConcurrent', { def: 2, min: 1, max: 64 }, ctx.logger)
   let runningCount = 0
 
   /** Adds a Ticket to the queue unless that Ticket is already queued or being dispatched. */
