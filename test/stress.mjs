@@ -237,18 +237,29 @@ if (oneFlag) {
   // STORE_FILE 是模块级常量，同一进程里 boot 第二次仍指向第一个目录。
   // executor 立即返回，所以测到的耗时几乎全是 store 读写的代价。
   const perfScene = (N) => async () => {
+    const tag = `S${N === 50 ? '7' : N === 150 ? '8' : '9'}`
     const inst = await boot({ run: async () => ({ output: [{ type: 'text', text: 'ok' }], stopReason: 'done' }) })
     try {
       const t0 = now()
       await Promise.all(Array.from({ length: N }, (_, i) => inst.request.execute({ text: `perf-${i}`, sender: 'u' }).catch(() => null)))
-      await until(async () => (await inst.readStore()).tickets.every(t => t.status === 'ended'), { timeout: 240_000 })
+      const settled = await until(async () => (await inst.readStore()).tickets.every(t => t.status === 'ended'), { timeout: 240_000 })
       const total = now() - t0
+      const store = await inst.readStore()
+      const ended = store.tickets.filter(t => t.status === 'ended')
       const size = (await stat(join(inst.dir, 'tickets.json'))).size
       const per = total / N
       console.log(`  N=${String(N).padStart(3)} 总 ${String(total).padStart(6)}ms 单条 ${per.toFixed(1).padStart(6)}ms store ${(size / 1024).toFixed(0).padStart(4)}KB`)
       // 关键指标：每写一条 ticket 的代价。它随 store 变大而上升 = 每次变更重写整份文件。
       console.log(`  B/条=${(size / N).toFixed(0)}  写入效率=${(size / 1048576 / (total / 1000)).toFixed(2)} MB/s`)
-      check(`S${N === 50 ? '7' : N === 150 ? '8' : '9'}: 全部完成`, true)
+      // 这三条以前是 `check('全部完成', true)` 硬编码——until 的返回值被丢掉，
+      // 等待超时也照样 PASS。现在按实际收敛状态、落盘条数、ended 条数分别判。
+      check(`${tag}: 全部收敛为 ended`, settled, settled ? '' : `超时前只结束 ${ended.length}/${N}`)
+      check(`${tag}: 落盘条数等于请求数`, store.tickets.length === N, `落盘 ${store.tickets.length} / 预期 ${N}`)
+      check(`${tag}: ended 条数等于请求数`, ended.length === N, `ended ${ended.length} / 预期 ${N}`)
+      if (!settled) {
+        const stuck = store.tickets.filter(t => t.status !== 'ended').slice(0, 3)
+        console.log(`  诊断: 未结束 ${store.tickets.length - ended.length} 条，前三条 ${stuck.length ? stuck.map(t => `${t.id}/${t.status}/${t.assignment?.status ?? '-'}`).join(', ') : '无'}`)
+      }
     } finally { await inst.close() }
   }
   scenes.S7 = perfScene(50)

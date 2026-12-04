@@ -145,7 +145,7 @@ node test/stress.mjs S2 S7        # 只跑指定场景
 
 ## 压测
 
-`node test/stress.mjs` 七个场景：洪峰 400 条、慢执行器、永不完成 + 超时、dispatch/cancel 交错、执行器全抛错、混合负载，以及三个规模的吞吐基线。每个场景一个**子进程**——`STORE_FILE` 是模块级常量，同一进程里换 `DSH_SUPERAGENT_MINI_DIR` 不生效，不隔离就全写进同一个 store。
+`node test/stress.mjs` 九个场景：洪峰 400 条、慢执行器、永不完成 + 超时、dispatch/cancel 交错、执行器全抛错、混合负载，以及三个规模的吞吐基线（S7–S9 按实际收敛状态和落盘条数判定，不是只看跑完）。每个场景一个**子进程**——`STORE_FILE` 是模块级常量，同一进程里换 `DSH_SUPERAGENT_MINI_DIR` 不生效，不隔离就全写进同一个 store。
 
 实测（骁龙 4 Gen 2 + proot Ubuntu，Node v24）：
 
