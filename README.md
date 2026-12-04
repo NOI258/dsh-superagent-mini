@@ -113,14 +113,14 @@ composition。要改配置或换挂载方式，动那个文件，不用关心 np
 **3. `STORE_DIR` / `STORE_FILE` 是模块级常量**
 `import` 时读一次环境变量，之后换 `DSH_SUPERAGENT_MINI_DIR` 不生效。同一进程里没法起两个独立实例，测试必须隔离到子进程。
 
-**4. trigger 超过 5000 会修剪，可能剪掉仍 open 的 Ticket**
-修剪是 FIFO，不区分状态。剪掉的 Ticket 再提同样请求会再开一张票。
+**4. trigger 修剪是软上限**
+超过 5000 个 key 时启动恢复会修剪，但 open 票的 key 不受影响——否则同一请求会重复开票。上限只对已结束的工作生效。
 
 **5. 残余竞态窗口**
 `reply` 落在「prompt 已生成、assignment 还没写 running」之间时，消息会记录进 journal，但本次执行器看不到它。窗口很窄，没有完全原子化。
 
-**6. `used` 字段只读不写**
-memory 排序里 `used` 的 0.1 权重恒为 0，没有实际作用。容量上限（200 条）已有，满了返回 `memory_full` 要求先 forget。
+**6. recall 会重写 memory.json**
+`used` 现在按命中的条目累加，代价是每次有命中都要重写整份文件。记忆操作低频，暂时可接受。
 
 ## Bridge（只读）
 

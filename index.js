@@ -853,15 +853,28 @@ export function apply(ctx, config = {}) {
         }
 
         case 'recall': {
-          const state = await readMemories()
-          const needle = String(args.query ?? '').toLowerCase()
-          const rows = state.memories.filter(memory => {
-            if (args.scope && memory.scope !== args.scope) return false
-            if (!needle) return true
-            const haystack = `${memory.text} ${(memory.tags ?? []).join(' ')}`.toLowerCase()
-            return haystack.includes(needle)
-          }).sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
-          return { total: state.memories.length, matched: rows.length, memories: rows.slice(0, args.limit ?? 20) }
+          return memoryLock(async () => {
+            const state = await readMemories()
+            const needle = String(args.query ?? '').toLowerCase()
+            const rows = state.memories.filter(memory => {
+              if (args.scope && memory.scope !== args.scope) return false
+              if (!needle) return true
+              const haystack = `${memory.text} ${(memory.tags ?? []).join(' ')}`.toLowerCase()
+              return haystack.includes(needle)
+            }).sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
+            const page = rows.slice(0, args.limit ?? 20)
+            // `used` was read by selectMemories but never written, so its weight was always 0.
+            // Bump it for the rows actually returned — that is what "used" should mean.
+            const touched = new Set(page.map(memory => memory.id))
+            let changed = false
+            for (const memory of state.memories) {
+              if (!touched.has(memory.id)) continue
+              memory.used = (Number(memory.used) || 0) + 1
+              changed = true
+            }
+            if (changed) await writeMemories(state)
+            return { total: state.memories.length, matched: rows.length, memories: page }
+          })
         }
 
         case 'forget': {
@@ -939,7 +952,15 @@ export function apply(ctx, config = {}) {
       }
       const keys = Object.keys(store.triggers ?? {})
       if (keys.length > MAX_TRIGGERS) {
-        store.triggers = Object.fromEntries(keys.slice(-MAX_TRIGGERS).map(key => [key, store.triggers[key]]))
+        // A FIFO trim can drop the Trigger of a Ticket that is still open, and the same request
+        // would then create a second Ticket. Keep every open Ticket's key regardless of age;
+        // MAX_TRIGGERS stays a soft ceiling for finished work.
+        const openTriggers = new Set(store.tickets.filter(t => t.status === 'open').map(t => t.trigger))
+        const keep = new Set(keys.slice(-MAX_TRIGGERS))
+        for (const key of openTriggers) keep.add(key)
+        store.triggers = Object.fromEntries(
+          [...keep].filter(key => key in store.triggers).map(key => [key, store.triggers[key]]),
+        )
       }
       await writeStore(store)
       return { requeued, orphaned }

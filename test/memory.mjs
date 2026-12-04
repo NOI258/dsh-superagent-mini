@@ -45,7 +45,15 @@ const scoped = await mem.execute({ action: 'recall', scope: 'thread-b' })
 check('scope 隔离', (scoped.memories ?? []).every(m => m.scope !== 'thread-a'),
   (scoped.memories ?? []).map(m => m.scope).join(',') || '空')
 
-// 4. The store is bounded: filling it up must refuse new entries, not silently drop old ones.
+// 4. `used` is bumped for the rows a recall actually returns; before the fix it was read
+//    by selectMemories but never written, so its ranking weight was always zero.
+await mem.execute({ action: 'remember', text: 'usage counter entry', tags: ['usage-test'] })
+await mem.execute({ action: 'recall', query: 'usage counter' })
+const secondRecall = await mem.execute({ action: 'recall', query: 'usage counter' })
+const usageHit = secondRecall.memories.find(m => m.text === 'usage counter entry')
+check('recall 累加 used', usageHit?.used === 2, `used ${usageHit?.used}`)
+
+// 5. The store is bounded: filling it up must refuse new entries, not silently drop old ones.
 let filler = 0
 let hitLimit = false
 while (filler <= 400) {
