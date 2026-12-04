@@ -16,9 +16,9 @@
  *  - Admission is a matrix over (sender listed?, message addressed?), not a boolean.
  */
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 export const name = 'dsh-superagent-mini'
 export const inject = ['tools']
@@ -36,18 +36,57 @@ const MAX_TRIGGERS = 5_000
 const MAX_MEMORIES = 200
 const DEFAULT_EXECUTOR_TIMEOUT_MS = 30 * 60_000
 const DEFAULT_MAX_RETRIES = 1
+// Lock bounds: waiting longer than this means the store is wedged; a lock file older than
+// this is treated as abandoned (the owner died between open and unlink).
+const LOCK_WAIT_MS = 5_000
+const LOCK_STALE_MS = 15_000
 
 /**
- * Process-wide mutex for read-modify-write cycles on the store.
+ * In-process queue plus a cross-process file lock for one store file.
  *
- * `writeStore` already uses temp+rename, so a crash mid-write cannot corrupt the file. That
- * does not stop two concurrent tool calls from reading the same snapshot and silently losing
- * each other's edits. Every mutation below runs inside this queue; reads stay concurrent.
+ * The in-process queue alone is not enough: two DSH processes sharing one store directory
+ * each read the same snapshot and each write their own full copy — the later rename drops
+ * the earlier update without any error (test/multiprocess.mjs reproduces this). The lock
+ * file is created with O_EXCL, which is atomic, and carries pid + timestamp.
+ *
+ * `lockPath` is optional. Without it the mutex stays in-process only, which is what a caller
+ * wants when it knows it is the sole writer.
  */
-function createMutex() {
+function createMutex(lockPath) {
   let tail = Promise.resolve()
+  async function withFileLock(fn) {
+    if (!lockPath) return fn()
+    await mkdir(dirname(lockPath), { recursive: true })
+    const startedAt = Date.now()
+    let handle
+    for (;;) {
+      try {
+        handle = await open(lockPath, 'wx')
+        break
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error
+        let stale = false
+        try {
+          const info = await stat(lockPath)
+          stale = Date.now() - info.mtimeMs > LOCK_STALE_MS
+        } catch { /* vanished between open and stat: retry the open */ }
+        if (stale) { await unlink(lockPath).catch(() => {}); continue }
+        if (Date.now() - startedAt > LOCK_WAIT_MS) {
+          throw new Error(`dsh-superagent-mini: store lock busy > ${LOCK_WAIT_MS}ms: ${lockPath}`)
+        }
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+    }
+    try {
+      await handle.writeFile(`${process.pid} ${Date.now()}\n`).catch(() => {})
+      return await fn()
+    } finally {
+      await handle.close().catch(() => {})
+      await unlink(lockPath).catch(() => {})
+    }
+  }
   return function withLock(fn) {
-    const run = tail.then(fn, fn)
+    const run = tail.then(() => withFileLock(fn), () => withFileLock(fn))
     tail = run.then(() => {}, () => {})
     return run
   }
@@ -132,11 +171,14 @@ export function apply(ctx, config = {}) {
   const allowedSenders = new Set(config.allowedSenders ?? [])
   const autoDispatch = config.autoDispatch ?? true
   const admission = { ...ADMISSION_DEFAULTS, ...(config.admission ?? {}) }
-  const storeLock = createMutex()
+  // Lock files live beside the data they protect, so every process that opens this store
+  // contends on the same file. Without them two processes lose each other's writes
+  // (test/multiprocess.mjs).
+  const storeLock = createMutex(join(STORE_DIR, 'store.lock'))
   // memory.json is a second file with its own read-modify-write cycle. It gets a separate
   // lock: memory tools should not queue behind Ticket bookkeeping, but two concurrent
   // writers must still not read the same snapshot and drop each other's rows.
-  const memoryLock = createMutex()
+  const memoryLock = createMutex(join(STORE_DIR, 'memory.lock'))
   const executorTimeoutMs = readBoundedConfig(config, 'executorTimeoutMs',
     { def: DEFAULT_EXECUTOR_TIMEOUT_MS, min: 1_000, max: 3_600_000 }, ctx.logger)
   const maxRetries = readBoundedConfig(config, 'maxRetries',
