@@ -33,6 +33,7 @@ const MEMORY_FILE = join(STORE_DIR, 'memory.json')
 // Bounds that keep a long-running store from growing without limit.
 const MAX_JOURNAL_ENTRIES = 200
 const MAX_TRIGGERS = 5_000
+const MAX_MEMORIES = 200
 const DEFAULT_EXECUTOR_TIMEOUT_MS = 30 * 60_000
 const DEFAULT_MAX_RETRIES = 1
 
@@ -243,7 +244,13 @@ export function apply(ctx, config = {}) {
       return { memories: Array.isArray(parsed.memories) ? parsed.memories : [] }
     } catch (error) {
       if (error?.code === 'ENOENT') return { memories: [] }
-      throw error
+      // A corrupt memory file must not take recall/remember/forget down with it, and the next
+      // write must not silently overwrite whatever is in it. Move it aside once, then run
+      // with an empty view; the operator can inspect the backup.
+      const backup = `${MEMORY_FILE}.corrupt-${Date.now()}`
+      await rename(MEMORY_FILE, backup).catch(() => {})
+      ctx.logger?.warn?.('dsh-superagent-mini: memory.json 解析失败，已备份到 %s，按空记忆继续', backup)
+      return { memories: [] }
     }
   }
 
@@ -783,6 +790,11 @@ export function apply(ctx, config = {}) {
             const id = `m-${createHash('sha256').update(args.text).digest('hex').slice(0, 10)}`
             // Same text means the same lesson: update it instead of keeping two copies.
             const existing = state.memories.findIndex(m => m.id === id)
+            // A bounded store, but refuse the write instead of silently dropping the oldest
+            // lesson: which memory is expendable is a person's call, not the index's.
+            if (existing < 0 && state.memories.length >= MAX_MEMORIES) {
+              return { error: 'memory_full', limit: MAX_MEMORIES, hint: '先用 forget 删掉旧记忆再 remember' }
+            }
             const record = {
               id,
               text: args.text,
