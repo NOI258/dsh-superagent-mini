@@ -107,26 +107,37 @@ composition。要改配置或换挂载方式，动那个文件，不用关心 np
 **1. 写放大：每条 Ticket 70–90ms，吞吐约 11 条/秒**
 每次状态变更都重写整份 `tickets.json`，所以端到端耗时和 Executor 快慢基本无关。推导和实测都在《压测》里。修法有得选（写去抖、完成时只追加 journal、归档已结束的 ticket），但都会动存储层的正确性，没有小改动方案。
 
-**2. 锁只在进程内**
-`read-modify-write` 的互斥是进程内的。两个进程指向同一个 store 目录会互相覆盖。设计上是「一个 DSH 实例一个 store」，但没有强制。
+**2. 跨进程锁靠文件，不是数据库锁**
+`store.lock` / `memory.lock` 用 `O_EXCL` 创建，多个 DSH 进程指向同一 store 目录时串行化读-写。锁文件超过 15s 视为崩溃残留并清理，等待超过 5s 抛错。没有实现租约续期，超过 15s 的长写会被误判为 stale；当前的写都是毫秒级，暂时够用。
 
 **3. `STORE_DIR` / `STORE_FILE` 是模块级常量**
 `import` 时读一次环境变量，之后换 `DSH_SUPERAGENT_MINI_DIR` 不生效。同一进程里没法起两个独立实例，测试必须隔离到子进程。
 
-**4. 重开已 failed 的 Ticket 不重置重试预算**
-`reply` 把 failed 的 Ticket 重新打开时，`_attempts` 不清零，新的 Assignment 直接继承耗尽的重试次数，不会再重试。
-
-**5. Memory 没有容量上限**
-`memory.json` 只增不减，只有 recall 的 `limit` 控制取多少条返回，不控制存多少条。`used` 字段只读不写，排序里那 0.1 的权重恒为 0。
-
-**6. 配置数值不校验**
-`maxConcurrent` 传个非数字会变 `NaN`，`pump` 的条件永远为假，队列再也不出队。`executorTimeoutMs` 传 `NaN` 会立刻超时。没有 schema 校验。
-
-**7. trigger 超过 5000 会修剪，可能剪掉仍 open 的 Ticket**
+**4. trigger 超过 5000 会修剪，可能剪掉仍 open 的 Ticket**
 修剪是 FIFO，不区分状态。剪掉的 Ticket 再提同样请求会再开一张票。
 
-**8. 残余竞态窗口**
+**5. 残余竞态窗口**
 `reply` 落在「prompt 已生成、assignment 还没写 running」之间时，消息会记录进 journal，但本次执行器看不到它。窗口很窄，没有完全原子化。
+
+**6. `used` 字段只读不写**
+memory 排序里 `used` 的 0.1 权重恒为 0，没有实际作用。容量上限（200 条）已有，满了返回 `memory_full` 要求先 forget。
+
+## Bridge（只读）
+
+```bash
+node bridge.mjs --port=7788 [--token=<secret>]
+```
+
+读同一份 `tickets.json`，通过 loopback HTTP 暴露 Mission 状态与增量事件：
+
+```
+GET /health
+GET /missions[?status=open|ended]
+GET /missions/:id
+GET /missions/:id/events?after=<event_id>
+```
+
+只读，没有写接口——Ticket store 的唯一写者仍是插件（跨进程探针证明多写者会丢更新）。`event_id` 用 journal 下标，客户端缓存 `after` 做断线恢复。有 token 时要求 `Authorization: Bearer <token>`；只监听 `127.0.0.1` 并校验 Host。
 
 ## 测试
 
