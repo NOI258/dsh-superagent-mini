@@ -460,8 +460,11 @@ export function apply(ctx, config = {}) {
         return
       }
       // Terminal failure: the Ticket and its Assignment end together, so a list that filters
-      // on either one sees the same thing.
+      // on either one sees the same thing. The counter is written here too — otherwise the
+      // stored value stays one behind after the last attempt, and an audit of the row says
+      // the Ticket failed on its first try.
       const failed = await patchIfLive({
+        _attempts: attempts,
         status: 'ended',
         assignment: { ...(ticket.assignment ?? {}), status: 'failed', error: reason, ended_at: new Date().toISOString() },
       }).catch(() => false)
@@ -655,6 +658,10 @@ export function apply(ctx, config = {}) {
             // Reopen under the same Mandate: a person's message resumes the Ticket, it does not
             // create a new authorization. Only a person's stop withdraws a Mandate.
             ticket.status = 'open'
+            // A reopen is a fresh human-initiated attempt. Carrying the old counter over would
+            // spend this round's whole retry budget on the previous round's failures — the
+            // reopened Ticket would die on its first failure with no retry at all.
+            delete ticket._attempts
             ticket.assignment = { executor: null, status: 'pending', started_at: new Date().toISOString() }
             await writeStore(store)
             enqueue(ticket)
