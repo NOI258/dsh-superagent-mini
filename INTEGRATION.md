@@ -130,11 +130,9 @@ memory.json    长期记忆
 ```bash
 cd /root/workspace/dsh-superagent-mini
 
-node test/smoke.mjs          # 11 项：注册、恢复、幂等、并发写
-node test/resilience.mjs     # 17 项：超时、重试、上限
-node test/consistency.mjs    # 19 项：Trigger 幂等、取消打断重试
-node test/regressions.mjs    # 24 项：每次修 bug 加的防回归
-node test/stress.mjs         # 7 个负载场景，约 3 分钟
+./test-all.sh                # 全部功能测试（不含 stress）
+./test-all.sh --stress       # 再加 S1–S9 压测，约 3 分钟
+node test/bridge.mjs         # 只查只读 Bridge 接口
 ```
 
 排障顺序：
@@ -142,7 +140,7 @@ node test/stress.mjs         # 7 个负载场景，约 3 分钟
 1. `superagent_health` —— **先确认它在读你以为的那个 store**
 2. `superagent_ticket { action: "list", status: "open" }` —— 有没有卡住的票
 3. `node test/smoke.mjs` —— 能过说明插件本身没坏，问题在挂载或环境
-4. 全量回归 —— 四个功能测试 + 压测
+4. 全量回归 —— `./test-all.sh`；要压测加 `--stress`
 
 **别靠猜。** 先跑测试区分"代码坏了"和"环境没配对"，再看具体逻辑。
 
