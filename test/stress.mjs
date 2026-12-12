@@ -144,19 +144,26 @@ if (oneFlag) {
   }
 
   // S2: 慢 executor。确认并发闸门真的在并行，不是串行。
+  //
+  // 这里的 executor 时长不能太短。dispatch 每次要过 store 锁，实测相邻两次
+  // startActivation 间隔约 10–30 ms（设备越快越接近下限）。若 executor 只有 20 ms，
+  // 执行窗口和派发间隔同量级，峰值永远只到 2–3，断言 ≥4 会稳定失败——那测的是
+  // 设备速度，不是并发闸门。用 200 ms 让窗口远大于派发间隔，峰值才能反映闸门本身：
+  // 实测峰值直接打满 maxConcurrent=8。
+  const S2_EXEC_MS = 200
   scenes.S2 = async () => {
-    const inst = await boot({ run: async () => { await sleep(20); return { output: [{ type: 'text', text: 'ok' }], stopReason: 'done' } } })
+    const inst = await boot({ run: async () => { await sleep(S2_EXEC_MS); return { output: [{ type: 'text', text: 'ok' }], stopReason: 'done' } } })
     try {
       const N = 160
       const t0 = now()
       await Promise.all(Array.from({ length: N }, (_, i) => inst.request.execute({ text: `slow-${i}`, sender: 'u' }).catch(() => null)))
       const settled = await until(async () => (await inst.readStore()).tickets.every(t => t.status === 'ended'), { timeout: 120_000 })
       const total = now() - t0
-      const ideal = Math.ceil(N / 8) * 20
-      console.log(`  N=${N} 每个 20ms 并发 8 → 实测 ${total}ms（纯执行理论 ${ideal}ms），峰值并发 ${inst.stats.peakActive}`)
+      const ideal = Math.ceil(N / 8) * S2_EXEC_MS
+      console.log(`  N=${N} 每个 ${S2_EXEC_MS}ms 并发 8 → 实测 ${total}ms（纯执行理论 ${ideal}ms），峰值并发 ${inst.stats.peakActive}`)
       check('S2: 全部完成', settled)
-      // 慢不等于没并发。并发闸门看峰值，不看总耗时：executor 只占 20ms，
-      // 其余时间在 store 读写上，总耗时被写放大主导，不能拿它判并发。
+      // 慢不等于没并发。并发闸门看峰值，不看总耗时：总耗时被 store 写放大主导，
+      // 只有峰值能说明闸门是否真的放行多个 executor。
       check('S2: 并发确实生效（峰值 ≥ 4）', inst.stats.peakActive >= 4, `峰值 ${inst.stats.peakActive}`)
       console.log(`  单条平均 ${(total / N).toFixed(1)}ms，其中 executor 只有 20ms/8 ≈ 2.5ms`)
       await invariants('S2', inst, { maxConcurrent: 8, allEnded: true, noRunning: true })
