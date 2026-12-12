@@ -19,6 +19,7 @@ const SCENARIOS = [
   'memory-writes-do-not-collide',
   'cancel-stops-pending-retry',
   'cancel-during-running-executor',
+  'corrupt-store-is-diagnosable',
 ]
 
 if (scenario) {
@@ -37,7 +38,7 @@ if (scenario) {
 }
 
 async function runScenario(name) {
-  const { mkdtemp, readFile, rm } = await import('node:fs/promises')
+  const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
 
@@ -125,6 +126,21 @@ async function runScenario(name) {
     check('all ten memories persisted', state.memories.length === 10, `stored: ${state.memories.length}`)
     const distinct = new Set(state.memories.map(m => m.text)).size
     check('no memory was lost or duplicated', distinct === 10, `distinct: ${distinct}`)
+  }
+
+  if (name === 'corrupt-store-is-diagnosable') {
+    // 原子写让损坏概率很低，但外部编辑、磁盘问题仍可能留下半截文件。此时必须显式失败：
+    // 静默重建会抹掉仍在生效的授权，而只抛 "Unexpected token" 又让人不知道该修哪个文件。
+    const broken = '{ "tickets": [ {"id": "t1" '
+    await writeFile(join(dir, 'tickets.json'), broken)
+    apply(ctx, { autoDispatch: false })
+    const health = tools.get('superagent_health')
+    let message = ''
+    try { await health.execute({}) } catch (error) { message = String(error?.message ?? error) }
+    check('失败信息带上文件路径', message.includes('tickets.json'), message.slice(0, 140))
+    check('失败信息说明不是合法 JSON', message.includes('JSON'), message.slice(0, 140))
+    const after = await readFile(join(dir, 'tickets.json'), 'utf8')
+    check('损坏文件没有被静默覆盖', after === broken)
   }
 
   if (name === 'cancel-stops-pending-retry') {

@@ -1,6 +1,6 @@
 # dsh-superagent-mini
 
-> 最后更新：2026-11-27 22:38 · 版本 v0.1.0（tag 在 `a63878d`）· 本轮：11 个工具合并为 4 个，schema 5974 → 4347 字节
+> 最后更新：2026-12-04 · 版本 v0.1.0（tag 在 `a63878d`）；之后有未打 tag 的可靠性修复、跨进程锁与只读 Bridge
 
 想要的效果：丢一个请求进来，agent 自己开个子会话去干，干完回来说一声。DSH 自带的 `subagent` 是一次性的，回来就结束，没法「同一件事接着聊」。所以写了这个。
 
@@ -107,47 +107,55 @@ composition。要改配置或换挂载方式，动那个文件，不用关心 np
 **1. 写放大：每条 Ticket 70–90ms，吞吐约 11 条/秒**
 每次状态变更都重写整份 `tickets.json`，所以端到端耗时和 Executor 快慢基本无关。推导和实测都在《压测》里。修法有得选（写去抖、完成时只追加 journal、归档已结束的 ticket），但都会动存储层的正确性，没有小改动方案。
 
-**2. 锁只在进程内**
-`read-modify-write` 的互斥是进程内的。两个进程指向同一个 store 目录会互相覆盖。设计上是「一个 DSH 实例一个 store」，但没有强制。
+**2. 跨进程锁靠文件，不是数据库锁**
+`store.lock` / `memory.lock` 用 `O_EXCL` 创建，多个 DSH 进程指向同一 store 目录时串行化读-写。锁文件超过 15s 视为崩溃残留并清理，等待超过 5s 抛错。没有实现租约续期，超过 15s 的长写会被误判为 stale；当前的写都是毫秒级，暂时够用。
 
 **3. `STORE_DIR` / `STORE_FILE` 是模块级常量**
 `import` 时读一次环境变量，之后换 `DSH_SUPERAGENT_MINI_DIR` 不生效。同一进程里没法起两个独立实例，测试必须隔离到子进程。
 
-**4. 重开已 failed 的 Ticket 不重置重试预算**
-`reply` 把 failed 的 Ticket 重新打开时，`_attempts` 不清零，新的 Assignment 直接继承耗尽的重试次数，不会再重试。
+**4. trigger 修剪是软上限**
+超过 5000 个 key 时启动恢复会修剪，但 open 票的 key 不受影响——否则同一请求会重复开票。上限只对已结束的工作生效。
 
-**5. Memory 没有容量上限**
-`memory.json` 只增不减，只有 recall 的 `limit` 控制取多少条返回，不控制存多少条。`used` 字段只读不写，排序里那 0.1 的权重恒为 0。
-
-**6. 配置数值不校验**
-`maxConcurrent` 传个非数字会变 `NaN`，`pump` 的条件永远为假，队列再也不出队。`executorTimeoutMs` 传 `NaN` 会立刻超时。没有 schema 校验。
-
-**7. trigger 超过 5000 会修剪，可能剪掉仍 open 的 Ticket**
-修剪是 FIFO，不区分状态。剪掉的 Ticket 再提同样请求会再开一张票。
-
-**8. 残余竞态窗口**
+**5. 残余竞态窗口**
 `reply` 落在「prompt 已生成、assignment 还没写 running」之间时，消息会记录进 journal，但本次执行器看不到它。窗口很窄，没有完全原子化。
+
+**6. recall 会重写 memory.json**
+`used` 现在按命中的条目累加，代价是每次有命中都要重写整份文件。记忆操作低频，暂时可接受。
+
+## Bridge（只读）
+
+```bash
+node bridge.mjs --port=7788 [--token=<secret>]
+```
+
+读同一份 `tickets.json`，通过 loopback HTTP 暴露 Mission 状态与增量事件：
+
+```
+GET /health
+GET /missions[?status=open|ended]
+GET /missions/:id
+GET /missions/:id/events?after=<event_id>
+```
+
+只读，没有写接口——Ticket store 的唯一写者仍是插件（跨进程探针证明多写者会丢更新）。`event_id` 用 journal 下标，客户端缓存 `after` 做断线恢复。有 token 时要求 `Authorization: Bearer <token>`；只监听 `127.0.0.1` 并校验 Host。
 
 ## 测试
 
 ```bash
-node test/smoke.mjs
-node test/resilience.mjs
-node test/consistency.mjs
-node test/regressions.mjs
-node test/stress.mjs              # 全套压测，约 3 分钟
-node test/stress.mjs S2 S7        # 只跑指定场景
+./test-all.sh                     # 全部功能测试（不含 stress）
+./test-all.sh --stress            # 再加上 S1–S9 压测，约 3 分钟
+node test/stress.mjs S2 S7        # 只跑指定压测场景
 ```
 
-功能测试都是独立进程、临时 store，不碰真实数据。`resilience` 跑超时和重试，`consistency` 跑 Trigger 幂等、Memory 并发写、取消打断重试，`regressions` 是每次修完 bug 往里加的防回归用例（取消落在启动窗口、同票双 Executor、排队时 reply 丢失、取消毁掉完成报告等），`stress` 是负载测试。
+功能测试都是独立进程、临时 store，不碰真实数据。`config` 跑配置边界（NaN/Infinity/负数/小数/字符串/null/极大值），`retry-consistency` 跑重开预算与取消打断 backoff，`memory` 跑损坏容错/去重/上限/`used` 计数，`multiprocess` 用两个真实进程验证跨进程锁，`bridge` 起真实子进程验证只读接口，`trigger-prune` 验证 open 票的 trigger 不被修剪，`packaging` 校验 `package.json.files` 与文档里直接调用的脚本一致（防止再次出现 `bridge.mjs` 未随包发布的情况）。`stress` 是负载测试。
 
 新写用例时注意：断言要能描述「修好之后应该成立」的那一侧，然后拿旧代码跑一遍确认它会 FAIL。只验证「全绿」等于没验证——2026-11-27 那轮 7 处修复，旧代码下正好 7 个断言失败，恢复后全绿，这才说明测试真的在测东西。
 
 ## 压测
 
-`node test/stress.mjs` 七个场景：洪峰 400 条、慢执行器、永不完成 + 超时、dispatch/cancel 交错、执行器全抛错、混合负载，以及三个规模的吞吐基线。每个场景一个**子进程**——`STORE_FILE` 是模块级常量，同一进程里换 `DSH_SUPERAGENT_MINI_DIR` 不生效，不隔离就全写进同一个 store。
+`node test/stress.mjs` 九个场景：洪峰 400 条、慢执行器、永不完成 + 超时、dispatch/cancel 交错、执行器全抛错、混合负载，以及三个规模的吞吐基线（S7–S9 按实际收敛状态和落盘条数判定，不是只看跑完）。每个场景一个**子进程**——`STORE_FILE` 是模块级常量，同一进程里换 `DSH_SUPERAGENT_MINI_DIR` 不生效，不隔离就全写进同一个 store。
 
-实测（骁龙 4 Gen 2 + proot Ubuntu，Node v24）：
+实测（2026-11-27，进程内锁版本；骁龙 4 Gen 2 + proot Ubuntu，Node v24）：
 
 | 规模 | 总耗时 | 单条 | store |
 |---|---|---|---|
@@ -155,7 +163,11 @@ node test/stress.mjs S2 S7        # 只跑指定场景
 | 150 条 | 13.2 s | 87.9 ms | 145 KB |
 | 300 条 | 27.0 s | 90.0 ms | 290 KB |
 
-**每条 Ticket 的完整生命周期约 70–90 ms，和 Executor 快慢基本无关。** 一个 20 ms 就能跑完的执行器，端到端也要 30 ms 以上（S2：160 条 / 并发 8 / executor 20 ms → 5.4 s）。原因是每个状态变更都在**重写整份 `tickets.json`**：一次 dispatch 一次完成，两次全量写。300 条时平均文件 145 KB，600 次写 ≈ 87 MB IO，这是耗时的主体。
+2026-12-04 加上跨进程文件锁后重跑全套：S1–S9 约 214 s、0 场景失败。写密集场景单条耗时略有上升（每次读-改-写多一次锁文件开/关），量级不变。
+
+**每条 Ticket 的完整生命周期约 70–90 ms，和 Executor 快慢基本无关。** 一个 20 ms 就能跑完的执行器，端到端也要 30 ms 以上（2026-12-04 实测：S2 160 条 / 并发 8 / executor 20 ms → 5.4 s）。原因是每个状态变更都在**重写整份 `tickets.json`**：一次 dispatch 一次完成，两次全量写。300 条时平均文件 145 KB，600 次写 ≈ 87 MB IO，这是耗时的主体。
+
+S2 现在把 executor 设成 200 ms：dispatch 之间的间隔只有 10–30 ms，executor 太短时执行窗口来不及重叠，峰值只到 2–3，那条 `峰值 ≥ 4` 的断言测到的就是设备速度而不是并发闸门。拉长窗口后峰值稳定打满 8（2026-12-12 实测三次，峰值均为 8）。
 
 所以吞吐上限约 **11 条/秒**，与执行器无关。对小批量请求（一次丢几条进来让它自己跑）完全够用；一次性灌几百条会明显排队。
 
@@ -176,7 +188,7 @@ node test/stress.mjs S2 S7        # 只跑指定场景
 
 容器里没有 `getprop`，所以上面这些是机主说明 + 手机端实测补的（2026-11-27）：`ro.product.model=V2444A`、`ro.product.device=PD2444`、`ro.build.version.release=15`、`ro.board.platform=parrot`。
 
-五个测试文件只依赖 Node 标准库（`node:zlib`、`node:child_process`、`node:fs`），每个场景跑在独立子进程和临时 store 里，不碰真实数据。只有这套环境是实测过的。
+十二个测试文件只依赖 Node 标准库（`node:child_process`、`node:fs`、`node:os`），每个场景跑在独立子进程和临时 store 里，不碰真实数据。只有这套环境是实测过的。
 
 ## License
 

@@ -16,9 +16,9 @@
  *  - Admission is a matrix over (sender listed?, message addressed?), not a boolean.
  */
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 export const name = 'dsh-superagent-mini'
 export const inject = ['tools']
@@ -33,23 +33,88 @@ const MEMORY_FILE = join(STORE_DIR, 'memory.json')
 // Bounds that keep a long-running store from growing without limit.
 const MAX_JOURNAL_ENTRIES = 200
 const MAX_TRIGGERS = 5_000
+const MAX_MEMORIES = 200
 const DEFAULT_EXECUTOR_TIMEOUT_MS = 30 * 60_000
 const DEFAULT_MAX_RETRIES = 1
+// Lock bounds: waiting longer than this means the store is wedged; a lock file older than
+// this is treated as abandoned (the owner died between open and unlink).
+const LOCK_WAIT_MS = 5_000
+const LOCK_STALE_MS = 15_000
 
 /**
- * Process-wide mutex for read-modify-write cycles on the store.
+ * In-process queue plus a cross-process file lock for one store file.
  *
- * `writeStore` already uses temp+rename, so a crash mid-write cannot corrupt the file. That
- * does not stop two concurrent tool calls from reading the same snapshot and silently losing
- * each other's edits. Every mutation below runs inside this queue; reads stay concurrent.
+ * The in-process queue alone is not enough: two DSH processes sharing one store directory
+ * each read the same snapshot and each write their own full copy — the later rename drops
+ * the earlier update without any error (test/multiprocess.mjs reproduces this). The lock
+ * file is created with O_EXCL, which is atomic, and carries pid + timestamp.
+ *
+ * `lockPath` is optional. Without it the mutex stays in-process only, which is what a caller
+ * wants when it knows it is the sole writer.
  */
-function createMutex() {
+function createMutex(lockPath) {
   let tail = Promise.resolve()
+  async function withFileLock(fn) {
+    if (!lockPath) return fn()
+    await mkdir(dirname(lockPath), { recursive: true })
+    const startedAt = Date.now()
+    let handle
+    for (;;) {
+      try {
+        handle = await open(lockPath, 'wx')
+        break
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error
+        let stale = false
+        try {
+          const info = await stat(lockPath)
+          stale = Date.now() - info.mtimeMs > LOCK_STALE_MS
+        } catch { /* vanished between open and stat: retry the open */ }
+        if (stale) { await unlink(lockPath).catch(() => {}); continue }
+        if (Date.now() - startedAt > LOCK_WAIT_MS) {
+          throw new Error(`dsh-superagent-mini: store lock busy > ${LOCK_WAIT_MS}ms: ${lockPath}`)
+        }
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+    }
+    try {
+      await handle.writeFile(`${process.pid} ${Date.now()}\n`).catch(() => {})
+      return await fn()
+    } finally {
+      await handle.close().catch(() => {})
+      await unlink(lockPath).catch(() => {})
+    }
+  }
   return function withLock(fn) {
-    const run = tail.then(fn, fn)
+    const run = tail.then(() => withFileLock(fn), () => withFileLock(fn))
     tail = run.then(() => {}, () => {})
     return run
   }
+}
+
+/**
+ * Reads one numeric config value with an explicit range and a documented default.
+ *
+ * `Math.max(min, Number(raw))` is not a validator: `Number('abc')` is NaN and
+ * `Math.max(1, NaN)` is NaN. A NaN limit makes `runningCount < maxConcurrent` false
+ * forever, so the queue silently stops dispatching. Missing input keeps the default;
+ * non-finite input (NaN, Infinity, unparsable strings, objects) falls back to the
+ * default with a warning; finite out-of-range input is clamped to the nearest bound.
+ */
+function readBoundedConfig(config, key, bounds, logger) {
+  const { def, min, max } = bounds
+  const raw = config?.[key]
+  if (raw === undefined) return def
+  const n = Number(raw)
+  if (!Number.isFinite(n)) {
+    logger?.warn?.(`dsh-superagent-mini: config.${key}=${String(raw)} 不是有限数字，退回默认值 ${def}`)
+    return def
+  }
+  const value = Math.min(max, Math.max(min, Math.floor(n)))
+  if (value !== n) {
+    logger?.warn?.(`dsh-superagent-mini: config.${key}=${String(raw)} 超出 [${min}, ${max}]，取 ${value}`)
+  }
+  return value
 }
 
 /** The admission matrix from `src/admission.ts` upstream. Only authored cells are legal. */
@@ -74,11 +139,23 @@ function triggerKey(source, thread, sender, text) {
 }
 
 async function readStore() {
+  let raw
   try {
-    return JSON.parse(await readFile(STORE_FILE, 'utf8'))
+    raw = await readFile(STORE_FILE, 'utf8')
   } catch (error) {
     if (error?.code === 'ENOENT') return { tickets: [], triggers: {} }
     throw error
+  }
+  try {
+    return JSON.parse(raw)
+  } catch (error) {
+    // Never rebuild silently here: dropping the tickets would erase authorizations that are
+    // still in force. Fail loudly, but name the file and its size so the failure is
+    // diagnosable instead of a bare "Unexpected token".
+    throw new Error(
+      `dsh-superagent-mini: store 不是合法 JSON（${STORE_FILE}，${Buffer.byteLength(raw)} 字节）：${String(error?.message ?? error)}`,
+      { cause: error },
+    )
   }
 }
 
@@ -106,16 +183,22 @@ export function apply(ctx, config = {}) {
   const allowedSenders = new Set(config.allowedSenders ?? [])
   const autoDispatch = config.autoDispatch ?? true
   const admission = { ...ADMISSION_DEFAULTS, ...(config.admission ?? {}) }
-  const storeLock = createMutex()
+  // Lock files live beside the data they protect, so every process that opens this store
+  // contends on the same file. Without them two processes lose each other's writes
+  // (test/multiprocess.mjs).
+  const storeLock = createMutex(join(STORE_DIR, 'store.lock'))
   // memory.json is a second file with its own read-modify-write cycle. It gets a separate
   // lock: memory tools should not queue behind Ticket bookkeeping, but two concurrent
   // writers must still not read the same snapshot and drop each other's rows.
-  const memoryLock = createMutex()
-  const executorTimeoutMs = Math.max(1_000, Number(config.executorTimeoutMs ?? DEFAULT_EXECUTOR_TIMEOUT_MS))
-  const maxRetries = Math.max(0, Number(config.maxRetries ?? DEFAULT_MAX_RETRIES))
+  const memoryLock = createMutex(join(STORE_DIR, 'memory.lock'))
+  const executorTimeoutMs = readBoundedConfig(config, 'executorTimeoutMs',
+    { def: DEFAULT_EXECUTOR_TIMEOUT_MS, min: 1_000, max: 3_600_000 }, ctx.logger)
+  const maxRetries = readBoundedConfig(config, 'maxRetries',
+    { def: DEFAULT_MAX_RETRIES, min: 0, max: 100 }, ctx.logger)
   // Recovery runs during `apply`, which is before every other plugin has finished registering
   // the services `dispatchTicket` needs. Give the tree a moment before pumping the queue.
-  const startupDelayMs = Math.max(0, Number(config.startupDelayMs ?? 1_500))
+  const startupDelayMs = readBoundedConfig(config, 'startupDelayMs',
+    { def: 1_500, min: 0, max: 3_600_000 }, ctx.logger)
   const startedAt = Date.now()
 
   // Team state: several people may ask at once, so Requests queue instead of all starting.
@@ -127,7 +210,7 @@ export function apply(ctx, config = {}) {
   // Executors at once — not even when a reply re-queues a Ticket that was already queued, or a
   // retry fires while the previous attempt is still winding down.
   const inFlight = new Set()
-  const maxConcurrent = Math.max(1, Number(config.maxConcurrent ?? 2))
+  const maxConcurrent = readBoundedConfig(config, 'maxConcurrent', { def: 2, min: 1, max: 64 }, ctx.logger)
   let runningCount = 0
 
   /** Adds a Ticket to the queue unless that Ticket is already queued or being dispatched. */
@@ -215,7 +298,13 @@ export function apply(ctx, config = {}) {
       return { memories: Array.isArray(parsed.memories) ? parsed.memories : [] }
     } catch (error) {
       if (error?.code === 'ENOENT') return { memories: [] }
-      throw error
+      // A corrupt memory file must not take recall/remember/forget down with it, and the next
+      // write must not silently overwrite whatever is in it. Move it aside once, then run
+      // with an empty view; the operator can inspect the backup.
+      const backup = `${MEMORY_FILE}.corrupt-${Date.now()}`
+      await rename(MEMORY_FILE, backup).catch(() => {})
+      ctx.logger?.warn?.('dsh-superagent-mini: memory.json 解析失败，已备份到 %s，按空记忆继续', backup)
+      return { memories: [] }
     }
   }
 
@@ -432,8 +521,11 @@ export function apply(ctx, config = {}) {
         return
       }
       // Terminal failure: the Ticket and its Assignment end together, so a list that filters
-      // on either one sees the same thing.
+      // on either one sees the same thing. The counter is written here too — otherwise the
+      // stored value stays one behind after the last attempt, and an audit of the row says
+      // the Ticket failed on its first try.
       const failed = await patchIfLive({
+        _attempts: attempts,
         status: 'ended',
         assignment: { ...(ticket.assignment ?? {}), status: 'failed', error: reason, ended_at: new Date().toISOString() },
       }).catch(() => false)
@@ -627,6 +719,10 @@ export function apply(ctx, config = {}) {
             // Reopen under the same Mandate: a person's message resumes the Ticket, it does not
             // create a new authorization. Only a person's stop withdraws a Mandate.
             ticket.status = 'open'
+            // A reopen is a fresh human-initiated attempt. Carrying the old counter over would
+            // spend this round's whole retry budget on the previous round's failures — the
+            // reopened Ticket would die on its first failure with no retry at all.
+            delete ticket._attempts
             ticket.assignment = { executor: null, status: 'pending', started_at: new Date().toISOString() }
             await writeStore(store)
             enqueue(ticket)
@@ -748,6 +844,11 @@ export function apply(ctx, config = {}) {
             const id = `m-${createHash('sha256').update(args.text).digest('hex').slice(0, 10)}`
             // Same text means the same lesson: update it instead of keeping two copies.
             const existing = state.memories.findIndex(m => m.id === id)
+            // A bounded store, but refuse the write instead of silently dropping the oldest
+            // lesson: which memory is expendable is a person's call, not the index's.
+            if (existing < 0 && state.memories.length >= MAX_MEMORIES) {
+              return { error: 'memory_full', limit: MAX_MEMORIES, hint: '先用 forget 删掉旧记忆再 remember' }
+            }
             const record = {
               id,
               text: args.text,
@@ -764,15 +865,28 @@ export function apply(ctx, config = {}) {
         }
 
         case 'recall': {
-          const state = await readMemories()
-          const needle = String(args.query ?? '').toLowerCase()
-          const rows = state.memories.filter(memory => {
-            if (args.scope && memory.scope !== args.scope) return false
-            if (!needle) return true
-            const haystack = `${memory.text} ${(memory.tags ?? []).join(' ')}`.toLowerCase()
-            return haystack.includes(needle)
-          }).sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
-          return { total: state.memories.length, matched: rows.length, memories: rows.slice(0, args.limit ?? 20) }
+          return memoryLock(async () => {
+            const state = await readMemories()
+            const needle = String(args.query ?? '').toLowerCase()
+            const rows = state.memories.filter(memory => {
+              if (args.scope && memory.scope !== args.scope) return false
+              if (!needle) return true
+              const haystack = `${memory.text} ${(memory.tags ?? []).join(' ')}`.toLowerCase()
+              return haystack.includes(needle)
+            }).sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
+            const page = rows.slice(0, args.limit ?? 20)
+            // `used` was read by selectMemories but never written, so its weight was always 0.
+            // Bump it for the rows actually returned — that is what "used" should mean.
+            const touched = new Set(page.map(memory => memory.id))
+            let changed = false
+            for (const memory of state.memories) {
+              if (!touched.has(memory.id)) continue
+              memory.used = (Number(memory.used) || 0) + 1
+              changed = true
+            }
+            if (changed) await writeMemories(state)
+            return { total: state.memories.length, matched: rows.length, memories: page }
+          })
         }
 
         case 'forget': {
@@ -850,7 +964,15 @@ export function apply(ctx, config = {}) {
       }
       const keys = Object.keys(store.triggers ?? {})
       if (keys.length > MAX_TRIGGERS) {
-        store.triggers = Object.fromEntries(keys.slice(-MAX_TRIGGERS).map(key => [key, store.triggers[key]]))
+        // A FIFO trim can drop the Trigger of a Ticket that is still open, and the same request
+        // would then create a second Ticket. Keep every open Ticket's key regardless of age;
+        // MAX_TRIGGERS stays a soft ceiling for finished work.
+        const openTriggers = new Set(store.tickets.filter(t => t.status === 'open').map(t => t.trigger))
+        const keep = new Set(keys.slice(-MAX_TRIGGERS))
+        for (const key of openTriggers) keep.add(key)
+        store.triggers = Object.fromEntries(
+          [...keep].filter(key => key in store.triggers).map(key => [key, store.triggers[key]]),
+        )
       }
       await writeStore(store)
       return { requeued, orphaned }

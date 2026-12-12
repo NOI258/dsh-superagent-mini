@@ -144,19 +144,26 @@ if (oneFlag) {
   }
 
   // S2: 慢 executor。确认并发闸门真的在并行，不是串行。
+  //
+  // 这里的 executor 时长不能太短。dispatch 每次要过 store 锁，实测相邻两次
+  // startActivation 间隔约 10–30 ms（设备越快越接近下限）。若 executor 只有 20 ms，
+  // 执行窗口和派发间隔同量级，峰值永远只到 2–3，断言 ≥4 会稳定失败——那测的是
+  // 设备速度，不是并发闸门。用 200 ms 让窗口远大于派发间隔，峰值才能反映闸门本身：
+  // 实测峰值直接打满 maxConcurrent=8。
+  const S2_EXEC_MS = 200
   scenes.S2 = async () => {
-    const inst = await boot({ run: async () => { await sleep(20); return { output: [{ type: 'text', text: 'ok' }], stopReason: 'done' } } })
+    const inst = await boot({ run: async () => { await sleep(S2_EXEC_MS); return { output: [{ type: 'text', text: 'ok' }], stopReason: 'done' } } })
     try {
       const N = 160
       const t0 = now()
       await Promise.all(Array.from({ length: N }, (_, i) => inst.request.execute({ text: `slow-${i}`, sender: 'u' }).catch(() => null)))
       const settled = await until(async () => (await inst.readStore()).tickets.every(t => t.status === 'ended'), { timeout: 120_000 })
       const total = now() - t0
-      const ideal = Math.ceil(N / 8) * 20
-      console.log(`  N=${N} 每个 20ms 并发 8 → 实测 ${total}ms（纯执行理论 ${ideal}ms），峰值并发 ${inst.stats.peakActive}`)
+      const ideal = Math.ceil(N / 8) * S2_EXEC_MS
+      console.log(`  N=${N} 每个 ${S2_EXEC_MS}ms 并发 8 → 实测 ${total}ms（纯执行理论 ${ideal}ms），峰值并发 ${inst.stats.peakActive}`)
       check('S2: 全部完成', settled)
-      // 慢不等于没并发。并发闸门看峰值，不看总耗时：executor 只占 20ms，
-      // 其余时间在 store 读写上，总耗时被写放大主导，不能拿它判并发。
+      // 慢不等于没并发。并发闸门看峰值，不看总耗时：总耗时被 store 写放大主导，
+      // 只有峰值能说明闸门是否真的放行多个 executor。
       check('S2: 并发确实生效（峰值 ≥ 4）', inst.stats.peakActive >= 4, `峰值 ${inst.stats.peakActive}`)
       console.log(`  单条平均 ${(total / N).toFixed(1)}ms，其中 executor 只有 20ms/8 ≈ 2.5ms`)
       await invariants('S2', inst, { maxConcurrent: 8, allEnded: true, noRunning: true })
@@ -237,18 +244,29 @@ if (oneFlag) {
   // STORE_FILE 是模块级常量，同一进程里 boot 第二次仍指向第一个目录。
   // executor 立即返回，所以测到的耗时几乎全是 store 读写的代价。
   const perfScene = (N) => async () => {
+    const tag = `S${N === 50 ? '7' : N === 150 ? '8' : '9'}`
     const inst = await boot({ run: async () => ({ output: [{ type: 'text', text: 'ok' }], stopReason: 'done' }) })
     try {
       const t0 = now()
       await Promise.all(Array.from({ length: N }, (_, i) => inst.request.execute({ text: `perf-${i}`, sender: 'u' }).catch(() => null)))
-      await until(async () => (await inst.readStore()).tickets.every(t => t.status === 'ended'), { timeout: 240_000 })
+      const settled = await until(async () => (await inst.readStore()).tickets.every(t => t.status === 'ended'), { timeout: 240_000 })
       const total = now() - t0
+      const store = await inst.readStore()
+      const ended = store.tickets.filter(t => t.status === 'ended')
       const size = (await stat(join(inst.dir, 'tickets.json'))).size
       const per = total / N
       console.log(`  N=${String(N).padStart(3)} 总 ${String(total).padStart(6)}ms 单条 ${per.toFixed(1).padStart(6)}ms store ${(size / 1024).toFixed(0).padStart(4)}KB`)
       // 关键指标：每写一条 ticket 的代价。它随 store 变大而上升 = 每次变更重写整份文件。
       console.log(`  B/条=${(size / N).toFixed(0)}  写入效率=${(size / 1048576 / (total / 1000)).toFixed(2)} MB/s`)
-      check(`S${N === 50 ? '7' : N === 150 ? '8' : '9'}: 全部完成`, true)
+      // 这三条以前是 `check('全部完成', true)` 硬编码——until 的返回值被丢掉，
+      // 等待超时也照样 PASS。现在按实际收敛状态、落盘条数、ended 条数分别判。
+      check(`${tag}: 全部收敛为 ended`, settled, settled ? '' : `超时前只结束 ${ended.length}/${N}`)
+      check(`${tag}: 落盘条数等于请求数`, store.tickets.length === N, `落盘 ${store.tickets.length} / 预期 ${N}`)
+      check(`${tag}: ended 条数等于请求数`, ended.length === N, `ended ${ended.length} / 预期 ${N}`)
+      if (!settled) {
+        const stuck = store.tickets.filter(t => t.status !== 'ended').slice(0, 3)
+        console.log(`  诊断: 未结束 ${store.tickets.length - ended.length} 条，前三条 ${stuck.length ? stuck.map(t => `${t.id}/${t.status}/${t.assignment?.status ?? '-'}`).join(', ') : '无'}`)
+      }
     } finally { await inst.close() }
   }
   scenes.S7 = perfScene(50)
