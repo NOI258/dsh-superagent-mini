@@ -54,6 +54,13 @@ $DSH_PROFILE_DIR/superagent-mini  否则跟着 profile
 
 `tickets.json` 存票和 journal，`memory.json` 存长期记忆。
 
+这两个文件损坏时的处理不一样，是有意的：
+
+- **`memory.json` 坏了**：备份成 `memory.json.corrupt-<时间>`，按空记忆继续。记忆丢了不会让任务停摆。
+- **`tickets.json` 坏了**：直接失败，并报出文件路径和字节数（如 `store 不是合法 JSON（/path/tickets.json，27 字节）：…`）。**不静默重建**——把票清空等于撤销掉还在生效的授权。
+
+所以看到那句 `store 不是合法 JSON` 时，别急着删文件：先看字节数判断是截断还是写坏，再决定恢复还是重建。
+
 **分开是有意的。** 票的 journal 随任务结束就没人看了，值得留下的教训要活过每一张产生它的票。
 
 ## 四个照抄来的规则
@@ -138,6 +145,8 @@ GET /missions/:id/events?after=<event_id>
 ```
 
 只读，没有写接口——Ticket store 的唯一写者仍是插件（跨进程探针证明多写者会丢更新）。`event_id` 用 journal 下标，客户端缓存 `after` 做断线恢复。有 token 时要求 `Authorization: Bearer <token>`；只监听 `127.0.0.1` 并校验 Host。
+
+`bridge.mjs` 在 `package.json` 的 `files` 里——从 npm 装下来也能直接跑这条命令。`test/packaging.mjs` 会盯着这一点：`files` 漏了哪个文件、或者文档里调用了没随包发布的脚本，它都会失败。
 
 ## 测试
 
