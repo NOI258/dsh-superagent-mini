@@ -147,7 +147,7 @@ GET /missions/:id/events?after=<event_id>
 node test/stress.mjs S2 S7        # 只跑指定压测场景
 ```
 
-功能测试都是独立进程、临时 store，不碰真实数据。`config` 跑配置边界（NaN/Infinity/负数/小数/字符串/null/极大值），`retry-consistency` 跑重开预算与取消打断 backoff，`memory` 跑损坏容错/去重/上限/`used` 计数，`multiprocess` 用两个真实进程验证跨进程锁，`bridge` 起真实子进程验证只读接口，`trigger-prune` 验证 open 票的 trigger 不被修剪。`stress` 是负载测试。
+功能测试都是独立进程、临时 store，不碰真实数据。`config` 跑配置边界（NaN/Infinity/负数/小数/字符串/null/极大值），`retry-consistency` 跑重开预算与取消打断 backoff，`memory` 跑损坏容错/去重/上限/`used` 计数，`multiprocess` 用两个真实进程验证跨进程锁，`bridge` 起真实子进程验证只读接口，`trigger-prune` 验证 open 票的 trigger 不被修剪，`packaging` 校验 `package.json.files` 与文档里直接调用的脚本一致（防止再次出现 `bridge.mjs` 未随包发布的情况）。`stress` 是负载测试。
 
 新写用例时注意：断言要能描述「修好之后应该成立」的那一侧，然后拿旧代码跑一遍确认它会 FAIL。只验证「全绿」等于没验证——2026-11-27 那轮 7 处修复，旧代码下正好 7 个断言失败，恢复后全绿，这才说明测试真的在测东西。
 
@@ -186,7 +186,7 @@ node test/stress.mjs S2 S7        # 只跑指定压测场景
 
 容器里没有 `getprop`，所以上面这些是机主说明 + 手机端实测补的（2026-11-27）：`ro.product.model=V2444A`、`ro.product.device=PD2444`、`ro.build.version.release=15`、`ro.board.platform=parrot`。
 
-十一个测试文件只依赖 Node 标准库（`node:child_process`、`node:fs`、`node:os`），每个场景跑在独立子进程和临时 store 里，不碰真实数据。只有这套环境是实测过的。
+十二个测试文件只依赖 Node 标准库（`node:child_process`、`node:fs`、`node:os`），每个场景跑在独立子进程和临时 store 里，不碰真实数据。只有这套环境是实测过的。
 
 ## License
 

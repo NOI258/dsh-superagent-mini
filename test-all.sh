@@ -3,7 +3,7 @@
 set -u
 FAILED=0
 FAILED_FILES=""
-for t in smoke resilience consistency regressions config retry-consistency memory multiprocess bridge trigger-prune; do
+for t in smoke resilience consistency regressions config retry-consistency memory multiprocess bridge trigger-prune packaging; do
   echo "=== $t ==="
   if ! node "test/$t.mjs"; then
     FAILED=$((FAILED + 1))

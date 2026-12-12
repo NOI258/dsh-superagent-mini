@@ -139,11 +139,23 @@ function triggerKey(source, thread, sender, text) {
 }
 
 async function readStore() {
+  let raw
   try {
-    return JSON.parse(await readFile(STORE_FILE, 'utf8'))
+    raw = await readFile(STORE_FILE, 'utf8')
   } catch (error) {
     if (error?.code === 'ENOENT') return { tickets: [], triggers: {} }
     throw error
+  }
+  try {
+    return JSON.parse(raw)
+  } catch (error) {
+    // Never rebuild silently here: dropping the tickets would erase authorizations that are
+    // still in force. Fail loudly, but name the file and its size so the failure is
+    // diagnosable instead of a bare "Unexpected token".
+    throw new Error(
+      `dsh-superagent-mini: store 不是合法 JSON（${STORE_FILE}，${Buffer.byteLength(raw)} 字节）：${String(error?.message ?? error)}`,
+      { cause: error },
+    )
   }
 }
 
